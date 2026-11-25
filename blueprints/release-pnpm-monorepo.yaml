@@ -1,0 +1,33 @@
+name: Release
+run-name: Create Release for ${{github.event.repository.name}} ${{ github.ref_name }}
+
+# A push to main releases; a dispatch rehearses. The dry run does everything up
+# to the publish and prints, per package, the files it would ship - run it
+# before the first real release, and again after any change to a package's
+# `files` field. A dispatch from any branch other than main is always a
+# rehearsal, so it cannot release by accident.
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run everything up to the publish and print what each package would ship"
+        type: boolean
+        default: true
+
+concurrency: release
+
+permissions:
+  contents: write
+
+jobs:
+
+  release:
+    uses: NoiXdev/github-workflows/.github/workflows/create_pnpm_monorepo_changelog_version_release_publish.yaml@main
+    with:
+      # Dependencies first: a package that uses a sibling is installed with the
+      # sibling resolved from the registry, so the sibling has to be there.
+      packages: "@scope/tokens @scope/core @scope/ui"
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run || github.ref != 'refs/heads/main') }}
+    secrets: inherit

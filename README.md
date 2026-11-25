@@ -175,6 +175,32 @@ See the blueprint for how to use it [here](./blueprints/release-docker.yaml).
 A Simple Workflow that generates a changelog, version and creates a release designed for npm projects
 See Bluprint for how to use it [here](./blueprints/release-npm.yaml)
 
+#### [Create pnpm Monorepo Changelog + Version + Release + Publish](./.github/workflows/create_pnpm_monorepo_changelog_version_release_publish.yaml)
+
+The npm workflow's counterpart for a pnpm workspace that publishes several
+packages under one version: one tag and one changelog for the repository, and
+every package named in `packages` ships at that version. Pnpm comes from the
+repository's `packageManager` field.
+
+- `packages` is the list of workspace package names, separated by spaces, in
+  publish order. The packages are published one at a time in exactly that
+  order, so name them dependency-first: a consumer resolves a sibling from the
+  registry, and it has to be there already.
+- The version is written into the root manifest and into each named package
+  and nothing else, so a private app in the same workspace keeps its own.
+  `workspace:*` dependencies are rewritten to the exact version by
+  `pnpm publish`.
+- `dry_run` runs everything up to the publish and prints what each package
+  would ship. It makes no commit, tag, release, registry call or announcement,
+  and it does not need `NPM_TOKEN`.
+- Publishing uses `--access restricted`: the packages are private ones in a
+  paid npm organisation. The npm workflow publishes with the registry default
+  instead.
+
+`NPM_TOKEN` and the Discord webhook are read without being declared, so a
+caller has to pass `secrets: inherit`.
+See the blueprint for how to use it [here](./blueprints/release-pnpm-monorepo.yaml).
+
 #### [Create Tauri Changelog + Version + Release](./.github/workflows/create_tauri_changelog_version_release.yaml)
 
 A dispatch-driven release for Tauri desktop apps. Trigger it from the Actions tab and

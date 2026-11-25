@@ -1,0 +1,256 @@
+name: Create pnpm Monorepo Changelog + Version + Release + Publish
+
+# The npm workflow's counterpart for a pnpm workspace that publishes several
+# packages under one version. The release is one tag and one changelog for the
+# whole repository; every package named in `packages` ships at that version.
+#
+# Two things differ from the npm workflow because a workspace is not a single
+# package.
+#
+# The version is written into the root manifest and into every named package,
+# not only the root. `pnpm publish` rewrites a `workspace:*` dependency to the
+# exact version of the package it points at, so keeping the named packages in
+# step is what keeps those cross-references consistent in the tarballs.
+#
+# The packages are published one at a time, in the order they are given. A
+# package that depends on a sibling is resolved from the registry by whoever
+# installs it, so the dependency has to be there first: name the packages
+# dependency-first. `pnpm -r publish` would pick an order of its own, which is
+# why it is not used.
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: >
+          GitHub environment that every job holding a secret or pushing runs
+          in, for example `release`. Its protection rules - deployment
+          branches and tags, required reviewers, a wait timer - then gate the
+          release, and secrets stored on that environment reach only those
+          jobs. Empty runs without one, which is what every existing caller
+          gets.
+        type: string
+        default: ""
+      product_name:
+        description: >
+          Name shown in the release notification. Empty uses the repository
+          name, which is the right answer for every product so far.
+        type: string
+        default: ""
+      packages:
+        description: >
+          Workspace package names to publish, separated by spaces and in
+          publish order - dependencies before the packages that use them, for
+          example `@scope/tokens @scope/core @scope/ui`. Every name has to
+          match exactly one package of the workspace.
+        type: string
+        required: true
+      dry_run:
+        description: >
+          Run everything up to the publish, then print what each package would
+          ship instead of publishing it: no commit, no tag, no release, no
+          registry call and no announcement. The token is not needed for it,
+          so a repository can prove the plumbing before it has one.
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Create pnpm Monorepo Changelog + Version + Release + Publish
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The changelog is built from the commits since the last tag, so a
+          # shallow clone would see neither the tag nor most of the history.
+          fetch-depth: 0
+
+      # No `version:` - the action reads `packageManager` from the root
+      # manifest, so the workspace says which pnpm it wants, once.
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      # Before the changelog and the build, so that a name that matches
+      # nothing fails in seconds. `pnpm --filter` with no match succeeds
+      # without running anything, which would otherwise surface as a package
+      # that is silently never bumped or never published.
+      - name: Check the package list
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          set -euo pipefail
+          # The script is single-quoted on purpose: its template literals are
+          # JavaScript, not shell.
+          # shellcheck disable=SC2016
+          pnpm -r list --depth -1 --json | node -e '
+            const found = JSON.parse(require("fs").readFileSync(0, "utf8")).map((p) => p.name);
+            const wanted = process.env.PACKAGES.split(/\s+/).filter(Boolean);
+            let bad = wanted.length === 0;
+            if (bad) console.log("::error::packages is empty");
+            for (const w of wanted) {
+              const n = found.filter((f) => f === w).length;
+              if (n !== 1) {
+                console.log(`::error::"${w}" matches ${n} workspace packages, expected exactly one`);
+                bad = true;
+              }
+            }
+            if (new Set(wanted).size !== wanted.length) {
+              console.log("::error::packages names the same package twice");
+              bad = true;
+            }
+            if (bad) process.exit(1);
+            console.log(`Publish order: ${wanted.join(" -> ")}`);
+          '
+
+      - name: Generate changelog and calculate version number
+        id: changelog
+        uses: TriPSs/conventional-changelog-action@ee43def3241429afddab215ba89090cbf64fb45c # v6.4.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          version-file: ./package.json
+          skip-commit: true
+          skip-tag: true
+          skip-on-empty: true
+          skip-version-file: true
+          output-file: ./CHANGELOG.md
+
+      - name: "pnpm: Install"
+        if: ${{ steps.changelog.outputs.tag }}
+        run: pnpm install --frozen-lockfile
+
+      - name: "pnpm: build"
+        if: ${{ steps.changelog.outputs.tag }}
+        run: pnpm -r --if-present run build
+
+      # The root and every named package, and nothing else: a private app in
+      # the same workspace keeps a version of its own. `npm pkg set` edits the
+      # one field and leaves dependency ranges, `workspace:*` included,
+      # exactly as they are.
+      - name: "pnpm: version"
+        if: ${{ steps.changelog.outputs.tag }}
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          VERSION: ${{ steps.changelog.outputs.version }}
+        run: |
+          set -euo pipefail
+          npm pkg set "version=${VERSION}"
+          for pkg in ${PACKAGES}; do
+            pnpm --filter "${pkg}" exec npm pkg set "version=${VERSION}"
+          done
+
+      # What catches a bump that did not land in a package, whatever the reason.
+      - name: "pnpm: verify the versions are in sync"
+        if: ${{ steps.changelog.outputs.tag }}
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          VERSION: ${{ steps.changelog.outputs.version }}
+        run: |
+          set -euo pipefail
+          for pkg in ${PACKAGES}; do
+            have="$(pnpm --filter "${pkg}" exec node -p "require('./package.json').version")"
+            if [ "${have}" != "${VERSION}" ]; then
+              echo "::error::${pkg} says '${have}', the release is ${VERSION}"
+              exit 1
+            fi
+            echo "${pkg} says ${have} - in sync"
+          done
+
+      - name: "commit changes and add tag"
+        uses: EndBug/add-and-commit@a94899bca583c204427a224a7af87c02f9b325d5 # v9.1.4
+        if: ${{ steps.changelog.outputs.tag && !inputs.dry_run }}
+        with:
+          # Everything the steps above changed. The install is frozen, so the
+          # lockfile cannot be among it unless something is wrong, and build
+          # output is ignored by the repository.
+          add: .
+          tag: ${{ steps.changelog.outputs.tag }}
+          message: "chore(release): ${{ steps.changelog.outputs.tag }} [skip ci]"
+          push: true
+
+      - name: Create release
+        id: release
+        if: ${{ steps.changelog.outputs.tag && !inputs.dry_run }}
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          token: ${{ secrets.github_token }}
+          tag_name: ${{ steps.changelog.outputs.tag }}
+          name: ${{ steps.changelog.outputs.tag }}
+          body: ${{ steps.changelog.outputs.clean_changelog }}
+
+      # The rehearsal. The same loop as the publish below with `--dry-run`, so
+      # the order, the filter and the flags are the ones a real release uses;
+      # each package prints its tarball contents and resolved version.
+      - name: "pnpm: dry run - what each package would ship"
+        if: ${{ steps.changelog.outputs.tag && inputs.dry_run }}
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Dry run - nothing was published"
+            echo ""
+            echo "No commit, no tag, no release, no registry call, no announcement."
+            echo ""
+            echo "Files the rehearsal changed:"
+            echo '```'
+            git status --short
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for pkg in ${PACKAGES}; do
+            echo "::group::${pkg}"
+            out="$(pnpm --filter "${pkg}" publish --dry-run --access restricted --no-git-checks 2>&1)" || {
+              echo "${out}"
+              echo "::endgroup::"
+              exit 1
+            }
+            echo "${out}"
+            echo "::endgroup::"
+            {
+              echo ""
+              echo "#### ${pkg}"
+              echo '```'
+              echo "${out//npm notice /}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      # `restricted` is deliberate: these are private packages in a paid
+      # organisation. It is not a typo for the `public` a public package takes.
+      - name: "pnpm: publish"
+        if: ${{ steps.changelog.outputs.tag && !inputs.dry_run }}
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${NODE_AUTH_TOKEN:?Secret NPM_TOKEN is not set}"
+          for pkg in ${PACKAGES}; do
+            echo "::group::${pkg}"
+            pnpm --filter "${pkg}" publish --access restricted --no-git-checks
+            echo "::endgroup::"
+          done
+
+      - name: Announce the release
+        # Last, so the message goes out once the packages are actually on the
+        # registry — an announcement ahead of a failed publish points at
+        # something nobody can install. Only when a release was made, and
+        # never able to fail one.
+        if: ${{ steps.changelog.outputs.tag && !inputs.dry_run }}
+        continue-on-error: true
+        uses: NoiXdev/github-workflows/actions/announce-release@main
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK_RELEASE_NOTIFICATION }}
+          tag: ${{ steps.changelog.outputs.tag }}
+          body: ${{ steps.changelog.outputs.clean_changelog }}
+          url: ${{ steps.release.outputs.url }}
+          product-name: ${{ inputs.product_name }}
