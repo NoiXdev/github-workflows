@@ -154,6 +154,26 @@ on:
           existing caller gets.
         type: string
         default: ""
+      context_artifact:
+        description: >
+          Name of an artifact uploaded earlier in the same workflow run (for
+          example by a job of the caller that signs binaries on a macOS
+          runner) to download into the build context before either image is
+          built. Requires `context_artifact_path`. Empty downloads nothing,
+          which is what every existing caller gets.
+        type: string
+        default: ""
+      context_artifact_path:
+        description: >
+          Where that artifact is unpacked, relative to the repository root
+          (for example `internal/agentdist/prebuilt`). Every segment must
+          match `[A-Za-z0-9_][A-Za-z0-9._-]*`, so it can be neither absolute
+          nor climb out of the checkout, and the path must not exist in the
+          checkout. It is added to `.git/info/exclude`, so the release commit
+          never takes the downloaded files. Required when `context_artifact`
+          is set.
+        type: string
+        default: ""
     outputs:
       tag:
         description: "The created release tag (e.g. v0.1.0-rc.1)"
@@ -210,6 +230,8 @@ jobs:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           EXTRA_IMAGE: ${{ inputs.extra_image }}
           EXTRA_IMAGE_DOCKERFILE: ${{ inputs.extra_image_dockerfile }}
+          CONTEXT_ARTIFACT: ${{ inputs.context_artifact }}
+          CONTEXT_ARTIFACT_PATH: ${{ inputs.context_artifact_path }}
         run: |
           : "${DOCKERHUB_NAMESPACE:?Variable DOCKERHUB_NAMESPACE is not set}"
           : "${DOCKERHUB_IMAGE:?Variable DOCKERHUB_IMAGE is not set}"
@@ -223,6 +245,29 @@ jobs:
             echo "::error::extra_image is '${EXTRA_IMAGE}' but extra_image_dockerfile is empty"
             exit 1
           fi
+          # Both or neither: an artifact with nowhere to go, or a path with
+          # nothing to fill it, is a caller's mistake worth naming here.
+          if [ -n "${CONTEXT_ARTIFACT}" ] && [ -z "${CONTEXT_ARTIFACT_PATH}" ]; then
+            echo "::error::context_artifact is '${CONTEXT_ARTIFACT}' but context_artifact_path is empty"
+            exit 1
+          fi
+          if [ -z "${CONTEXT_ARTIFACT}" ] && [ -n "${CONTEXT_ARTIFACT_PATH}" ]; then
+            echo "::error::context_artifact_path is '${CONTEXT_ARTIFACT_PATH}' but context_artifact is empty"
+            exit 1
+          fi
+          # Relative, and every segment a plain name: no leading slash, no
+          # empty segment, and no `.` or `..`, because no segment may start
+          # with a dot. The path is also written into `.git/info/exclude`,
+          # and these characters carry no meaning in an ignore pattern.
+          # LC_ALL=C, in a subshell, so the ranges mean ASCII and nothing else.
+          if [ -n "${CONTEXT_ARTIFACT_PATH}" ]; then
+            segment='[A-Za-z0-9_][A-Za-z0-9._-]*'
+            re="^${segment}(/${segment})*\$"
+            if ! (LC_ALL=C; [[ "${CONTEXT_ARTIFACT_PATH}" =~ ${re} ]]); then
+              echo "::error::context_artifact_path '${CONTEXT_ARTIFACT_PATH}' must be relative, with every segment matching ${segment}"
+              exit 1
+            fi
+          fi
 
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -232,6 +277,82 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.ref || 'main' }}
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The caller's artifact (context_artifact), in three steps that are all
+      # skipped when it is empty. Straight after the checkout, so a path that
+      # collides with the tree fails before anything has been written.
+      #
+      # The path goes into `.git/info/exclude` before a single file lands
+      # there: the release commit stages with `git add -A`, and an exclude
+      # written up front keeps the files out of it whichever later step
+      # fails. `.git/info/exclude` ranks below the repository's own
+      # `.gitignore` files, so a negation there could still re-include them;
+      # `git check-ignore` below proves they are ignored rather than assuming
+      # it.
+      - name: Make room for the caller's artifact
+        if: ${{ inputs.context_artifact != '' }}
+        env:
+          CONTEXT_ARTIFACT_PATH: ${{ inputs.context_artifact_path }}
+        run: |
+          set -euo pipefail
+          p="${CONTEXT_ARTIFACT_PATH}"
+          if [ -e "${p}" ] || [ -L "${p}" ]; then
+            echo "::error::context_artifact_path '${p}' already exists in the checkout"
+            exit 1
+          fi
+          # An existing parent that is a symlink would carry the download out
+          # of the checkout, wherever the link points.
+          prefix=""
+          IFS=/ read -r -a segments <<< "${p}"
+          for s in "${segments[@]}"; do
+            prefix="${prefix:+${prefix}/}${s}"
+            if [ -L "${prefix}" ]; then
+              echo "::error::'${prefix}' in context_artifact_path is a symlink in the checkout"
+              exit 1
+            fi
+          done
+          exclude="$(git rev-parse --git-path info/exclude)"
+          mkdir -p "$(dirname "${exclude}")"
+          printf '/%s/\n' "${p}" >> "${exclude}"
+          mkdir -p "${p}"
+          if ! git check-ignore -q -- "${p}"; then
+            echo "::error::'${p}' is not ignored after adding it to ${exclude}; a .gitignore in the repository re-includes it"
+            exit 1
+          fi
+
+      # Same run, so no token and no run id: the action reads the artifact
+      # through the run's own runtime token. A digest mismatch fails the step,
+      # spelled out although it is the action's default.
+      - name: Download the caller's artifact
+        if: ${{ inputs.context_artifact != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.context_artifact }}
+          path: ${{ github.workspace }}/${{ inputs.context_artifact_path }}
+          digest-mismatch: error
+
+      - name: Check the caller's artifact
+        if: ${{ inputs.context_artifact != '' }}
+        env:
+          CONTEXT_ARTIFACT: ${{ inputs.context_artifact }}
+          CONTEXT_ARTIFACT_PATH: ${{ inputs.context_artifact_path }}
+        run: |
+          set -euo pipefail
+          p="${CONTEXT_ARTIFACT_PATH}"
+          if [ -z "$(find "${p}" -type f -print -quit)" ]; then
+            echo "::error::artifact '${CONTEXT_ARTIFACT}' put no file into ${p}"
+            exit 1
+          fi
+          # What `git add -A` in the release commit would see of the path:
+          # it must be nothing.
+          visible="$(git status --porcelain --untracked-files=all -- "${p}")"
+          if [ -n "${visible}" ]; then
+            echo "::error::files of artifact '${CONTEXT_ARTIFACT}' would reach the release commit:"
+            echo "${visible}"
+            exit 1
+          fi
+          echo "Artifact '${CONTEXT_ARTIFACT}' in ${p}, ignored by git:"
+          find "${p}" -type f -exec sha256sum {} +
 
       - name: Set up Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

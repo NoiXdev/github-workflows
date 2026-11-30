@@ -111,6 +111,51 @@ Two more inputs are opt-in and change nothing while empty:
   their version at build time, such as a Go binary built with
   `-ldflags "-X main.version=..."`.
 
+##### Files from an earlier job in the build context
+
+Some files cannot be made inside the image build: a macOS binary signed and
+notarized on a macOS runner, for example, whose signature carries a secure
+timestamp, so the image and the release asset can only hold the same bytes if
+one signed file goes to both. The caller uploads such files as an artifact in
+the same run and names it:
+
+```yaml
+jobs:
+  sign:
+    runs-on: macos-latest
+    steps:
+      # ... produce the files, then:
+      - uses: actions/upload-artifact@<sha> # pinned
+        with:
+          name: darwin-agents-signed
+          path: ${{ runner.temp }}/prebuilt/
+  release:
+    needs: [sign]
+    uses: NoiXdev/github-workflows/.github/workflows/create_docker_changelog_version_release.yaml@main
+    with:
+      bump: ${{ inputs.bump }}
+      context_artifact: darwin-agents-signed
+      context_artifact_path: internal/agentdist/prebuilt
+    secrets: inherit
+```
+
+Right after the checkout the workflow downloads the artifact (with
+`actions/download-artifact`, whose digest check fails the step on a mismatch)
+into `context_artifact_path`, so both images can `COPY` from it. The path:
+
+- must be relative, with every segment matching `[A-Za-z0-9_][A-Za-z0-9._-]*`
+  (no `..`, no leading dot, no absolute path, no symlinked parent);
+- must not exist in the checkout, so the artifact can never overwrite a
+  tracked file;
+- is added to `.git/info/exclude` before anything is downloaded, and checked
+  with `git check-ignore` and `git status`, so the release commit's
+  `git add -A` never takes the files, whichever later step fails.
+
+The files reach an image only if its context contains the path and the
+product's `.dockerignore` does not exclude it. What the image does with them,
+and how it proves they are what it expects, is the product's business. Both
+inputs are empty by default; then none of these steps run.
+
 Docker Hub is addressed through `vars.DOCKERHUB_NAMESPACE` /
 `vars.DOCKERHUB_IMAGE` and `secrets.DOCKERHUB_USERNAME` /
 `secrets.DOCKERHUB_TOKEN`, as the per-repository release workflows it
