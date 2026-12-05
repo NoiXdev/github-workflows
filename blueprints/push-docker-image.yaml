@@ -1,0 +1,77 @@
+name: Rebuild image
+run-name: Rebuild ${{ inputs.version }}${{ inputs.dry_run && ' (dry run)' || '' }}
+
+# Builds an image at a version it is handed and pushes it. Nothing else: no
+# changelog, no version written into the tree, no commit, no tag, no release.
+#
+# This is the standalone half of the workflow. The other half is a job in the
+# release workflow of the thing the image accompanies - a published library, a
+# site - which hands over the version that release just produced:
+#
+#   jobs:
+#     release:
+#       uses: NoiXdev/github-workflows/.github/workflows/create_pnpm_monorepo_changelog_version_release_publish.yaml@main
+#       with:
+#         packages: "@scope/tokens @scope/core @scope/ui"
+#         environment: release
+#       secrets: inherit
+#
+#     image:
+#       needs: [release]
+#       # Empty when the commit range released nothing. The tag output is NOT
+#       # gated on dry_run, so gate on both or the rehearsal pushes.
+#       if: ${{ needs.release.outputs.tag != '' }}
+#       uses: NoiXdev/github-workflows/.github/workflows/push_docker_image.yaml@main
+#       with:
+#         version: ${{ needs.release.outputs.tag }}
+#         # The release wrote the version and committed, so the dispatched
+#         # commit is the one before it. Build the tag, not this commit.
+#         ref: ${{ needs.release.outputs.tag }}
+#         dockerfile: apps/demo/Dockerfile
+#         environment: release
+#         dry_run: ${{ inputs.dry_run }}
+#       secrets: inherit
+#
+# Keeping the rebuild below as well is not a convenience. The publish in a
+# release cannot be taken back and the image can be rebuilt any number of
+# times, so the image goes second - and a failed push is then repaired by
+# dispatching this, rather than by re-running a release whose tag is taken.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, e.g. v1.2.0 - an existing release's tag"
+        required: true
+        type: string
+      dry_run:
+        description: "Build the image, push nothing"
+        type: boolean
+        default: false
+
+concurrency: push-docker-image
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    uses: NoiXdev/github-workflows/.github/workflows/push_docker_image.yaml@main
+    with:
+      # Required, and required for a reason: this workflow computes no
+      # version, so a wrong one here mistags the image without failing.
+      # Building the tag is what makes a rebuild reproduce a release instead
+      # of putting newer code under an older number.
+      version: ${{ inputs.version }}
+      ref: ${{ inputs.version }}
+      dockerfile: apps/demo/Dockerfile
+      # Two platforms build through emulation; drop the second to build only
+      # what the runner is.
+      platforms: linux/amd64,linux/arm64
+      # A product whose image takes its version at build time names the build
+      # argument that receives it (`VERSION=v1.2.0`).
+      # version_build_arg: VERSION
+      # The environment whose rules gate the push and whose secrets only this
+      # job receives; see "Release protection" in the README.
+      environment: release
+      dry_run: ${{ inputs.dry_run }}
+    secrets: inherit

@@ -1,0 +1,259 @@
+name: Push Docker Image
+
+# Builds a container image at a version it is handed, and pushes it. That is all
+# it does.
+#
+# It writes no file, makes no commit, creates no tag, cuts no release and
+# announces nothing. That is the point of it, not an omission: a product whose
+# *product* is the image calls `create_docker_changelog_version_release.yaml`,
+# which does all of that. This one is for an image that accompanies something
+# else — a demo of a published library, a preview of a site — where the release
+# was already cut by whoever released that something else. Two workflows each
+# cutting a release in one repository collide on the tag; one workflow that cuts
+# nothing cannot.
+#
+# So the version is an input rather than a computation. The caller passes the tag
+# its own release produced, and both carry the same number by construction
+# instead of by two independent computations agreeing.
+#
+# Where the image goes is read from repository or environment variables, never
+# taken as an input: a self-hosted registry's address does not belong in the YAML
+# of a public repository. The credentials come from environment secrets. The
+# coordinates and the credentials both accept the older `DOCKERHUB_*` names as a
+# fallback, by the same rule as
+# `create_docker_changelog_version_release.yaml`, so a product that already has
+# them can call this without adding a second set under new names.
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: >
+          GitHub environment the job runs in, for example `release`. The
+          registry credentials are read from it, and its protection rules gate
+          the push. Empty runs without one.
+        type: string
+        default: ""
+      version:
+        description: >
+          The version to tag the image with, with or without a leading `v`, for
+          example `v1.2.0`. Required: this workflow computes no version, and a
+          wrong one here mistags the image without failing. A version carrying a
+          pre-release part (`v1.2.0-rc.1`) is treated as a pre-release and does
+          not move `latest`.
+        type: string
+        required: true
+      ref:
+        description: >
+          The commit, branch or tag to build. Pass the release tag when chaining
+          this after a release: the release commit is the one that carries the
+          version, and it is created by the release, so the commit that
+          *dispatched* the release is the one before it. Empty builds whatever
+          the triggering event points at, which is the right answer for a
+          rehearsal, where the tag does not exist yet.
+        type: string
+        default: ""
+      context:
+        description: "Build context. The default is the repository root."
+        type: string
+        default: "."
+      dockerfile:
+        description: >
+          The dockerfile, when it is not `Dockerfile` in the context. Empty is
+          the build action's own default.
+        type: string
+        default: ""
+      platforms:
+        description: >
+          Comma-separated build platforms. Naming a second one builds a
+          multi-architecture image through QEMU.
+        type: string
+        default: linux/amd64
+      version_build_arg:
+        description: >
+          Name of a build argument that receives the version (`VERSION=v1.2.0`),
+          for an image whose contents take their version at build time. Empty
+          passes none.
+        type: string
+        default: ""
+      product_name:
+        description: >
+          Name used in the image title label. Empty uses the repository name.
+        type: string
+        default: ""
+      prerelease:
+        description: >
+          Force `latest` off for a final version. The pre-release part of the
+          version already does this on its own; this input is for a release
+          marked pre-release while carrying a final version.
+        type: boolean
+        default: false
+      dry_run:
+        description: >
+          Build and push nothing. No credential is needed for it, so a
+          repository can prove the build before it has one.
+        type: boolean
+        default: false
+    outputs:
+      tags:
+        description: "The image tags that were pushed, one per line. Empty on a dry run."
+        value: ${{ jobs.push.outputs.tags }}
+      digest:
+        description: "The pushed image digest. Empty on a dry run."
+        value: ${{ jobs.push.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  push:
+    name: Push Docker Image
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      # Everything that must be in place is checked before the build, not
+      # halfway through it: a missing variable surfacing as an authentication
+      # error against the registry after a ten-minute multi-architecture build
+      # is the failure this step exists to prevent.
+      - name: Check the inputs and the registry configuration
+        id: check
+        env:
+          VERSION: ${{ inputs.version }}
+          REGISTRY: ${{ vars.REGISTRY }}
+          REGISTRY_NAMESPACE: ${{ vars.REGISTRY_NAMESPACE || vars.DOCKERHUB_NAMESPACE }}
+          REGISTRY_IMAGE: ${{ vars.REGISTRY_IMAGE || vars.DOCKERHUB_IMAGE }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME || secrets.DOCKERHUB_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN || secrets.DOCKERHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          : "${REGISTRY_NAMESPACE:?Variable REGISTRY_NAMESPACE (or DOCKERHUB_NAMESPACE) is not set}"
+          : "${REGISTRY_IMAGE:?Variable REGISTRY_IMAGE (or DOCKERHUB_IMAGE) is not set}"
+          # Only the push needs credentials, so a rehearsal must not demand them.
+          if [ "${DRY_RUN}" != "true" ]; then
+              : "${REGISTRY_USERNAME:?Secret REGISTRY_USERNAME (or DOCKERHUB_USERNAME) is not set}"
+              : "${REGISTRY_TOKEN:?Secret REGISTRY_TOKEN (or DOCKERHUB_TOKEN) is not set}"
+          fi
+          # Rejected rather than normalised: a caller that passes a branch name
+          # or an empty string here would otherwise push an image tagged with it.
+          if ! printf '%s' "${VERSION}" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-+].+)?$'; then
+              echo "::error::version must be a semver, optionally v-prefixed, got '${VERSION}'"
+              exit 1
+          fi
+          # A pre-release part is what the semver spec calls everything after the
+          # first `-`. Derived from the string because this workflow has no
+          # version computation to ask, and asking the caller for a second,
+          # independent answer is how the two come to disagree.
+          case "${VERSION}" in
+              *-*) echo "is-prerelease=true" >> "$GITHUB_OUTPUT" ;;
+              *) echo "is-prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+          # Resolved once, here; the steps below read these rather than the
+          # variables, so the fallback rule is written in one place.
+          {
+            echo "registry=${REGISTRY:-docker.io}"
+            echo "namespace=${REGISTRY_NAMESPACE}"
+            echo "image=${REGISTRY_IMAGE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to the registry
+        if: ${{ inputs.dry_run == false }}
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ steps.check.outputs.registry }}
+          username: ${{ secrets.REGISTRY_USERNAME || secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.REGISTRY_TOKEN || secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute the image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.check.outputs.registry }}/${{ steps.check.outputs.namespace }}/${{ steps.check.outputs.image }}
+          # In its default `auto` flavor the action sets `latest` itself for a
+          # `type=semver` entry whose version carries no pre-release part, past
+          # the `enable=` gates below, which it never consults. So the implicit
+          # tag is switched off and the explicit, gated entry is the only thing
+          # that can produce `latest`. This mirrors
+          # `create_docker_changelog_version_release.yaml`, where the behaviour
+          # was measured against the pinned commit.
+          flavor: |
+            latest=false
+          # `{{version}}` always; everything that moves is gated on this not
+          # being a pre-release, from the version string as well as from the
+          # input, so the two cannot disagree.
+          tags: |
+            type=semver,pattern={{version}},value=${{ inputs.version }}
+            type=raw,value=latest,enable=${{ inputs.prerelease == false && steps.check.outputs.is-prerelease != 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }},enable=${{ inputs.prerelease == false && steps.check.outputs.is-prerelease != 'true' }}
+            type=semver,pattern={{major}},value=${{ inputs.version }},enable=${{ inputs.prerelease == false && steps.check.outputs.is-prerelease != 'true' }}
+          labels: |
+            org.opencontainers.image.title=${{ inputs.product_name || github.event.repository.name }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ inputs.version }}
+
+      - name: Build and push the image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          # Empty is the action's own default, `Dockerfile` in the context.
+          file: ${{ inputs.dockerfile }}
+          build-args: ${{ inputs.version_build_arg != '' && format('{0}={1}', inputs.version_build_arg, inputs.version) || '' }}
+          platforms: ${{ inputs.platforms }}
+          push: ${{ inputs.dry_run == false }}
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=push-image
+          cache-to: type=gha,mode=max,scope=push-image
+
+      - name: Summarise
+        if: ${{ always() && steps.check.conclusion == 'success' }}
+        env:
+          VERSION: ${{ inputs.version }}
+          REF: ${{ inputs.ref || github.sha }}
+          IS_PRERELEASE: ${{ steps.check.outputs.is-prerelease }}
+          PRERELEASE_INPUT: ${{ inputs.prerelease }}
+          PLATFORMS: ${{ inputs.platforms }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          {
+            if [ "${DRY_RUN}" = "true" ]; then
+                echo "### Dry run - the image was built and not pushed"
+            else
+                echo "### Image pushed"
+            fi
+            echo ""
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Version | \`${VERSION}\` |"
+            echo "| Built from | \`${REF}\` |"
+            echo "| Prerelease (derived) | \`${IS_PRERELEASE}\` |"
+            echo "| Prerelease (input) | \`${PRERELEASE_INPUT}\` |"
+            echo "| Platforms | \`${PLATFORMS}\` |"
+            echo "| Dry run | \`${DRY_RUN}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo ""
+            echo "**Image tags:**"
+            echo '```'
+            echo "${TAGS}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

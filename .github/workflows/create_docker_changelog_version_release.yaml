@@ -56,7 +56,7 @@ on:
       dry_run:
         description: >
           Build everything but push nothing: no image, no commit, no tag, no
-          release. It still validates the Docker Hub configuration, so a
+          release. It still validates the registry configuration, so a
           missing secret is caught by the rehearsal, and it still writes the
           GitHub Actions build cache; neither is a push.
         type: boolean
@@ -222,21 +222,37 @@ jobs:
     steps:
       # First, so that a missing variable is named here instead of surfacing
       # as an authentication error from the registry halfway through.
-      - name: Validate the Docker Hub configuration
+      #
+      # The coordinates are resolved once, here, and every later step reads the
+      # outputs rather than the variables. The generic names win and the
+      # `DOCKERHUB_*` ones are the fallback, with the host defaulting to
+      # `docker.io`: a caller that predates the generic names sets none of them,
+      # resolves to exactly what was hardcoded before, and cannot tell the
+      # difference. That equivalence is the whole requirement of this change, and
+      # it is the one thing here that no run can prove — a caller's release is
+      # not something to trigger as a test — so it is checked by reading.
+      - name: Resolve and validate the registry configuration
+        id: registry
         env:
-          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
-          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          REGISTRY: ${{ vars.REGISTRY }}
+          NAMESPACE: ${{ vars.REGISTRY_NAMESPACE || vars.DOCKERHUB_NAMESPACE }}
+          IMAGE: ${{ vars.REGISTRY_IMAGE || vars.DOCKERHUB_IMAGE }}
+          USERNAME: ${{ secrets.REGISTRY_USERNAME || secrets.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.REGISTRY_TOKEN || secrets.DOCKERHUB_TOKEN }}
           EXTRA_IMAGE: ${{ inputs.extra_image }}
           EXTRA_IMAGE_DOCKERFILE: ${{ inputs.extra_image_dockerfile }}
           CONTEXT_ARTIFACT: ${{ inputs.context_artifact }}
           CONTEXT_ARTIFACT_PATH: ${{ inputs.context_artifact_path }}
         run: |
-          : "${DOCKERHUB_NAMESPACE:?Variable DOCKERHUB_NAMESPACE is not set}"
-          : "${DOCKERHUB_IMAGE:?Variable DOCKERHUB_IMAGE is not set}"
-          : "${DOCKERHUB_USERNAME:?Secret DOCKERHUB_USERNAME is not set}"
-          : "${DOCKERHUB_TOKEN:?Secret DOCKERHUB_TOKEN is not set}"
+          : "${NAMESPACE:?Variable REGISTRY_NAMESPACE (or DOCKERHUB_NAMESPACE) is not set}"
+          : "${IMAGE:?Variable REGISTRY_IMAGE (or DOCKERHUB_IMAGE) is not set}"
+          : "${USERNAME:?Secret REGISTRY_USERNAME (or DOCKERHUB_USERNAME) is not set}"
+          : "${TOKEN:?Secret REGISTRY_TOKEN (or DOCKERHUB_TOKEN) is not set}"
+          {
+            echo "host=${REGISTRY:-docker.io}"
+            echo "namespace=${NAMESPACE}"
+            echo "image=${IMAGE}"
+          } >> "$GITHUB_OUTPUT"
           # Named here for the same reason as the four above: left to the
           # build, an empty dockerfile path surfaces as docker's own complaint
           # a long way in - after the version has been written and the first
@@ -493,19 +509,19 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to Docker Hub
+      - name: Log in to the registry
         if: ${{ inputs.dry_run == false }}
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
-          registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ${{ steps.registry.outputs.host }}
+          username: ${{ secrets.REGISTRY_USERNAME || secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.REGISTRY_TOKEN || secrets.DOCKERHUB_TOKEN }}
 
       - name: Compute the image tags
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: docker.io/${{ vars.DOCKERHUB_NAMESPACE }}/${{ vars.DOCKERHUB_IMAGE }}
+          images: ${{ steps.registry.outputs.host }}/${{ steps.registry.outputs.namespace }}/${{ steps.registry.outputs.image }}
           # In its default `auto` flavor the action sets `latest` itself for a
           # `type=semver` entry whose version carries no pre-release part
           # (src/meta.ts:183-196 at the pinned commit) - past the `enable=`
@@ -565,7 +581,7 @@ jobs:
         if: ${{ inputs.extra_image != '' }}
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: docker.io/${{ vars.DOCKERHUB_NAMESPACE }}/${{ inputs.extra_image }}
+          images: ${{ steps.registry.outputs.host }}/${{ steps.registry.outputs.namespace }}/${{ inputs.extra_image }}
           flavor: |
             latest=false
           tags: |

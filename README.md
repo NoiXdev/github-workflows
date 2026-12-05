@@ -156,11 +156,19 @@ product's `.dockerignore` does not exclude it. What the image does with them,
 and how it proves they are what it expects, is the product's business. Both
 inputs are empty by default; then none of these steps run.
 
-Docker Hub is addressed through `vars.DOCKERHUB_NAMESPACE` /
-`vars.DOCKERHUB_IMAGE` and `secrets.DOCKERHUB_USERNAME` /
-`secrets.DOCKERHUB_TOKEN`, as the per-repository release workflows it
-generalises already do. The workflow reads those secrets and the Discord
-webhook without declaring them, so a caller has to pass `secrets: inherit`.
+The registry is addressed through `vars.REGISTRY` (the host, defaulting to
+`docker.io`), `vars.REGISTRY_NAMESPACE` and `vars.REGISTRY_IMAGE`, with
+credentials in `secrets.REGISTRY_USERNAME` / `secrets.REGISTRY_TOKEN`. The
+older `vars.DOCKERHUB_NAMESPACE` / `vars.DOCKERHUB_IMAGE` and
+`secrets.DOCKERHUB_USERNAME` / `secrets.DOCKERHUB_TOKEN` are accepted as a
+fallback, so a caller that sets none of the generic names keeps logging in to
+Docker Hub with what it already has and building the same image reference. The
+workflow reads those secrets and the Discord webhook without declaring them, so
+a caller has to pass `secrets: inherit`.
+
+Where the image goes is read from variables and never taken as an input: this
+repository is public, and a self-hosted registry's address does not belong in
+the YAML of a public repository.
 
 A product whose version lives somewhere other than a JSON manifest — a
 `pyproject.toml`, a compose default, a shell script — points `version_script`
@@ -169,6 +177,35 @@ How a version reaches those files is the product's business, not this
 repository's; the same escape hatch the Tauri workflow has for its macOS
 build.
 See the blueprint for how to use it [here](./blueprints/release-docker.yaml).
+
+#### [Push Docker Image](./.github/workflows/push_docker_image.yaml)
+
+Builds a container image at a version it is handed, and pushes it. It writes no
+file, makes no commit, creates no tag, cuts no release and announces nothing.
+
+That is the point of it rather than an omission. A product whose *product* is
+the image calls the docker release workflow above, which does all of that. This
+one is for an image that accompanies something else - a demo of a published
+library, a preview of a site - where the release was already cut by whoever
+released that something else. Two workflows each cutting a release in one
+repository collide on the tag; one workflow that cuts nothing cannot.
+
+So `version` is a required input rather than a computation: the caller passes
+the tag its own release produced, and both carry the same number by
+construction instead of by two computations agreeing. A version with a
+pre-release part does not move `latest`. `ref` is what gets built - pass the
+release tag when chaining this after a release, because the release writes the
+version and commits, which makes the dispatched commit the one before it.
+
+- `context`, `dockerfile`, `platforms` and `version_build_arg` are the same
+  build inputs the docker release workflow takes.
+- `dry_run` builds and pushes nothing, and needs no credential, so a repository
+  can prove the build before it has one.
+- The outputs are `tags` (one per line) and `digest`.
+
+The registry is addressed exactly as in the docker release workflow above, and
+the same `DOCKERHUB_*` fallback applies.
+See the blueprint for how to use it [here](./blueprints/push-docker-image.yaml).
 
 #### [Create NPM Changelog + Version + Release + Publish](./.github/workflows/create_npm_changelog_version_release_publish.yaml)
 
@@ -193,9 +230,19 @@ repository's `packageManager` field.
 - `dry_run` runs everything up to the publish and prints what each package
   would ship. It makes no commit, tag, release, registry call or announcement,
   and it does not need `NPM_TOKEN`.
-- Publishing uses `--access restricted`: the packages are private ones in a
-  paid npm organisation. The npm workflow publishes with the registry default
+- `access` is `restricted` or `public`, passed to `pnpm publish` for every
+  named package. It defaults to `restricted` because the products that called
+  this workflow first were private packages in a paid npm organisation, and a
+  default of `public` would turn one of them public on its next release
+  without anybody asking. A public package has to say so: a scoped package
+  published without `--access public` lands private, and npm does not treat
+  that as an error. The npm workflow publishes with the registry default
   instead.
+- `tag` and `version` are workflow outputs, for a caller that has something to
+  do with the release it just cut - see
+  [Push Docker Image](#push-docker-image). The step producing them is not
+  gated on `dry_run`, so a rehearsal reports the tag it *would* have created:
+  gate on `dry_run` as well, or pass it on.
 
 `NPM_TOKEN` and the Discord webhook are read without being declared, so a
 caller has to pass `secrets: inherit`.

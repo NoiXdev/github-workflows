@@ -44,6 +44,17 @@ on:
           match exactly one package of the workspace.
         type: string
         required: true
+      access:
+        description: >
+          `restricted` or `public`, passed to `pnpm publish` for every named
+          package. The default is `restricted` because the products calling
+          this workflow today are private packages in a paid organisation,
+          and a default of `public` would turn one of them public on its next
+          release without anybody asking for it. A public package has to say
+          so: a scoped package published without `--access public` lands
+          private, and npm does not treat that as an error.
+        type: string
+        default: restricted
       dry_run:
         description: >
           Run everything up to the publish, then print what each package would
@@ -52,6 +63,25 @@ on:
           so a repository can prove the plumbing before it has one.
         type: boolean
         default: false
+    outputs:
+      tag:
+        description: >
+          The release tag, for example `v1.2.0`. Empty when the commit range
+          released nothing, because the changelog step runs with
+          `skip-on-empty`.
+
+          Read this carefully before gating anything on it: the step that
+          produces it is NOT gated on `dry_run`, so a rehearsal reports the
+          tag it WOULD have created. A caller that treats a non-empty tag as
+          "a release happened" acts on a dry run as if it were real. Gate on
+          `dry_run` as well, or pass `dry_run` on to whatever the tag feeds.
+        value: ${{ jobs.release.outputs.tag }}
+      version:
+        description: >
+          The same version without the leading `v`, for example `1.2.0`, and
+          empty under the same condition. The two are produced by one step and
+          cannot disagree.
+        value: ${{ jobs.release.outputs.version }}
 
 permissions:
   contents: write
@@ -61,6 +91,9 @@ jobs:
     name: Create pnpm Monorepo Changelog + Version + Release + Publish
     environment: ${{ inputs.environment }}
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.changelog.outputs.tag }}
+      version: ${{ steps.changelog.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -194,8 +227,16 @@ jobs:
         if: ${{ steps.changelog.outputs.tag && inputs.dry_run }}
         env:
           PACKAGES: ${{ inputs.packages }}
+          ACCESS: ${{ inputs.access }}
         run: |
           set -euo pipefail
+          # The same guard as the publish below, so the rehearsal catches a
+          # misspelled access level instead of leaving it for the one run that
+          # cannot be taken back.
+          case "${ACCESS}" in
+              restricted | public) ;;
+              *) echo "::error::access must be 'restricted' or 'public', got '${ACCESS}'"; exit 1 ;;
+          esac
           {
             echo "### Dry run - nothing was published"
             echo ""
@@ -208,7 +249,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           for pkg in ${PACKAGES}; do
             echo "::group::${pkg}"
-            out="$(pnpm --filter "${pkg}" publish --dry-run --access restricted --no-git-checks 2>&1)" || {
+            out="$(pnpm --filter "${pkg}" publish --dry-run --access "${ACCESS}" --no-git-checks 2>&1)" || {
               echo "${out}"
               echo "::endgroup::"
               exit 1
@@ -224,19 +265,28 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           done
 
-      # `restricted` is deliberate: these are private packages in a paid
-      # organisation. It is not a typo for the `public` a public package takes.
+      # The access level comes from the caller, defaulting to `restricted`
+      # because that is what the products calling this workflow were when it
+      # was written: private packages in a paid organisation. It is checked
+      # against the two values npm accepts rather than passed through, because
+      # a typo would otherwise reach `pnpm publish` as an unknown flag value
+      # and the failure would name the flag rather than the input.
       - name: "pnpm: publish"
         if: ${{ steps.changelog.outputs.tag && !inputs.dry_run }}
         env:
           PACKAGES: ${{ inputs.packages }}
+          ACCESS: ${{ inputs.access }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
           : "${NODE_AUTH_TOKEN:?Secret NPM_TOKEN is not set}"
+          case "${ACCESS}" in
+              restricted | public) ;;
+              *) echo "::error::access must be 'restricted' or 'public', got '${ACCESS}'"; exit 1 ;;
+          esac
           for pkg in ${PACKAGES}; do
             echo "::group::${pkg}"
-            pnpm --filter "${pkg}" publish --access restricted --no-git-checks
+            pnpm --filter "${pkg}" publish --access "${ACCESS}" --no-git-checks
             echo "::endgroup::"
           done
 
